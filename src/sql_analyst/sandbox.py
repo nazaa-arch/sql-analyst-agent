@@ -65,6 +65,81 @@ _TABLE_REF_RE = re.compile(
     r"\b(?:FROM|JOIN)\s+(?:[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?)",
     re.IGNORECASE,
 )
+_CTE_NAME_RE = re.compile(
+    r"(?:\bWITH(?:\s+RECURSIVE)?|,)\s*[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?\s*(?:\([^)]*\))?\s+AS\s*\(",
+    re.IGNORECASE,
+)
+
+
+def enforce_sql_limit(sql: str, max_rows: int) -> tuple[str, bool]:
+    """Automatically enforce a top-level SQL LIMIT cap (max_rows + 1 for truncation detection).
+
+    Scans outside string literals and parentheses so nested CTEs/subqueries are never modified.
+    Returns (effective_sql, limit_applied).
+    """
+    cap = max_rows + 1
+    n = len(sql)
+    i = 0
+    depth = 0
+    in_single = False
+    in_double = False
+    top_level_limit_span: tuple[int, int, int] | None = None  # (num_start, num_end, value)
+
+    while i < n:
+        ch = sql[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == '"':
+                if i + 1 < n and sql[i + 1] == '"':
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+
+        if depth == 0 and (ch == "L" or ch == "l"):
+            m = re.match(r"LIMIT\s+(\d+)\b", sql[i:], re.IGNORECASE)
+            prev_ok = i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")
+            if m and prev_ok:
+                num_start = i + m.start(1)
+                num_end = i + m.end(1)
+                top_level_limit_span = (num_start, num_end, int(m.group(1)))
+                i += m.end()
+                continue
+        i += 1
+
+    if top_level_limit_span is None:
+        return f"{sql.rstrip()} LIMIT {cap}", True
+
+    num_start, num_end, existing_limit = top_level_limit_span
+    if existing_limit > max_rows:
+        capped_sql = f"{sql[:num_start]}{cap}{sql[num_end:]}"
+        return capped_sql, True
+    return sql, False
 
 
 class SQLSecurityError(Exception):
@@ -199,8 +274,11 @@ def _readonly_authorizer(
     return sqlite3.SQLITE_DENY
 
 
-def validate_sql(sql: str) -> ValidationResult:
-    """Validate SQL statically against strict read-only sandbox rules."""
+def validate_sql(
+    sql: str,
+    known_tables: set[str] | frozenset[str] | None = None,
+) -> ValidationResult:
+    """Validate SQL statically against strict read-only sandbox rules (and optional schema grounding)."""
     if not sql or not sql.strip():
         return ValidationResult(
             is_valid=False,
@@ -271,10 +349,15 @@ def validate_sql(sql: str) -> ValidationResult:
             f"Forbidden SQL keyword(s) detected: {', '.join(found_forbidden)}."
         )
 
-    # Extract referenced table names for auditability
+    # Extract referenced table names for auditability & optional schema grounding
+    cte_names = {m.group(1).lower() for m in _CTE_NAME_RE.finditer(code_only)}
     tables_referenced = sorted(
-        {m.group(1).lower() for m in _TABLE_REF_RE.finditer(code_only)}
+        {m.group(1).lower() for m in _TABLE_REF_RE.finditer(code_only)} - cte_names
     )
+    unknown_tables: list[str] = []
+    if known_tables is not None:
+        known_lower = {t.lower() for t in known_tables}
+        unknown_tables = sorted(t for t in tables_referenced if t not in known_lower)
 
     return ValidationResult(
         is_valid=len(reasons) == 0,
@@ -282,6 +365,7 @@ def validate_sql(sql: str) -> ValidationResult:
         blocked_reasons=reasons,
         statement_type=statement_type,
         tables_referenced=tables_referenced,
+        unknown_tables=unknown_tables,
     )
 
 
@@ -317,12 +401,13 @@ def execute_readonly_sql(
     )
     conn.row_factory = sqlite3.Row
     try:
-        # Runtime defense-in-depth: query_only pragma + C-level authorizer + progress timeout
+        # Runtime defense-in-depth: query_only pragma + C-level authorizer + progress timeout + SQL LIMIT cap
         conn.execute("PRAGMA query_only = ON;")
         conn.set_authorizer(_readonly_authorizer)
         conn.set_progress_handler(_progress_handler, 500)
 
-        cursor = conn.execute(validation.normalized_sql)
+        effective_sql, limit_applied = enforce_sql_limit(validation.normalized_sql, max_rows)
+        cursor = conn.execute(effective_sql)
         columns = [desc[0] for desc in (cursor.description or [])]
         fetched = cursor.fetchmany(max_rows + 1)
         truncated = len(fetched) > max_rows
@@ -335,6 +420,7 @@ def execute_readonly_sql(
             rows=rows,
             row_count=len(rows),
             truncated=truncated,
+            limit_applied=limit_applied,
             execution_time_ms=elapsed_ms,
         )
     except sqlite3.OperationalError as exc:

@@ -6,6 +6,7 @@ import re
 import time
 from typing import Any
 
+from sql_analyst.charts import build_chart_spec, choose_primary_metric_col, humanize_col
 from sql_analyst.config import Settings
 from sql_analyst.database import get_schema_context, get_schema_info
 from sql_analyst.planner import BaseSQLPlanner, create_planner, detect_language
@@ -18,9 +19,7 @@ from sql_analyst.sandbox import (
 )
 from sql_analyst.schemas import (
     AnalystResponse,
-    ChartDataset,
     ChartSpec,
-    ChartType,
     KPIHighlight,
     LanguageCode,
     SQLExecutionResult,
@@ -29,18 +28,21 @@ from sql_analyst.schemas import (
     ToolStep,
     ValidationResult,
 )
+from sql_analyst.verifier import verify_numeric_grounding
 
 TABLE_KEYWORDS: dict[str, set[str]] = {
     "warehouses": {"warehouse", "gudang", "hub", "surabaya", "jakarta", "bandung", "semarang", "makassar"},
     "customers": {"customer", "pelanggan", "pembeli", "segment", "segmen", "province", "provinsi", "retail", "smb", "enterprise"},
     "products": {"product", "produk", "barang", "sku", "category", "kategori", "margin", "profit", "laba", "keuntungan", "stock", "stok"},
-    "orders": {"order", "orders", "pesanan", "revenue", "sales", "pendapatan", "penjualan", "omzet", "discount", "diskon", "payment", "pembayaran", "cancel", "batal", "return", "retur", "month", "bulan", "quarter", "kuartal", "status"},
+    "orders": {"order", "orders", "pesanan", "revenue", "sales", "pendapatan", "penjualan", "omzet", "discount", "diskon", "payment", "pembayaran", "cancel", "batal", "return", "retur", "month", "bulan", "quarter", "kuartal", "status", "growth", "mom", "qoq", "pertumbuhan"},
     "order_items": {"product", "produk", "category", "kategori", "quantity", "unit", "terjual", "margin", "profit", "laba", "item", "terlaris"},
     "shipments": {"shipment", "shipments", "delivery", "pengiriman", "carrier", "kurir", "ekspedisi", "delay", "delayed", "terlambat", "shipping", "ongkir", "biaya kirim"},
+    "brands": {"brand", "brands", "merek", "roas", "ads", "marketing", "campaign", "iklan", "novatech", "loomwear", "homecraft", "pureharvest", "vitalpeak"},
+    "ad_performance": {"roas", "ad", "ads", "spend", "marketing", "campaign", "kampanye", "iklan", "ctr", "cpa", "impressions", "clicks", "channel", "kanal", "brand", "brands", "merek"},
 }
 
-CURRENCY_HINTS = ("revenue", "amount", "spent", "value", "cost", "price", "profit", "discount")
-PERCENT_HINTS = ("pct", "rate", "margin", "share")
+CURRENCY_HINTS = ("revenue", "amount", "spent", "value", "cost", "price", "profit", "discount", "spend", "cpa", "budget")
+PERCENT_HINTS = ("pct", "rate", "margin", "share", "growth")
 
 
 def _select_relevant_tables(question: str, all_tables: list[TableSchema]) -> list[str]:
@@ -53,11 +55,15 @@ def _select_relevant_tables(question: str, all_tables: list[TableSchema]) -> lis
             selected.append(tname)
     if not selected:
         return available
-    # Ensure relational bridges are included when joining products/customers/shipments
+    # Ensure relational bridges are included when joining products/customers/shipments/ads
     if "order_items" in selected and "orders" not in selected:
         selected.append("orders")
     if "products" in selected and "orders" in selected and "order_items" not in selected:
         selected.append("order_items")
+    if "ad_performance" in selected and "brands" not in selected:
+        selected.append("brands")
+    if "brands" in selected and "ad_performance" not in selected:
+        selected.append("ad_performance")
     return sorted(set(selected))
 
 
@@ -93,8 +99,10 @@ def _format_metric_value(col_name: str, val: Any) -> str:
         return "N/A"
     if isinstance(val, bool):
         return str(val)
-    if isinstance(val, (int, float)):
+    if isinstance(val, int | float):
         low = col_name.lower()
+        if low == "roas":
+            return f"{float(val):.2f}x"
         if any(h in low for h in PERCENT_HINTS):
             return f"{float(val):.2f}%"
         if "days" in low:
@@ -107,116 +115,8 @@ def _format_metric_value(col_name: str, val: Any) -> str:
     return str(val)
 
 
-def _humanize_col(col: str) -> str:
-    return col.replace("_", " ").title().replace("Pct", "(%)").replace("Avg ", "Avg. ")
-
-
-def _choose_primary_metric_col(columns: list[str], rows: list[dict[str, Any]]) -> str | None:
-    if not rows:
-        return None
-    numeric_cols: list[str] = []
-    for col in columns:
-        low = col.lower()
-        if low.endswith("_id") or low == "id":
-            continue
-        sample_vals = [r.get(col) for r in rows if r.get(col) is not None]
-        if sample_vals and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in sample_vals):
-            numeric_cols.append(col)
-    if not numeric_cols:
-        return None
-
-    priority = [
-        "total_revenue",
-        "gross_profit",
-        "total_spent",
-        "net_revenue",
-        "delay_rate_pct",
-        "profit_margin_pct",
-        "cancellation_rate_pct",
-        "return_rate_pct",
-        "avg_delivery_days",
-        "total_discount",
-        "total_units_sold",
-        "units_sold",
-        "order_count",
-        "total_orders",
-        "stock_qty",
-        "avg_shipping_cost",
-        "total_amount",
-    ]
-    for p in priority:
-        if p in numeric_cols:
-            return p
-    return numeric_cols[-1]
-
-
-def build_chart_spec(
-    question: str,
-    plan_chart_type: ChartType,
-    result: SQLExecutionResult,
-) -> ChartSpec:
-    """Build a Chart.js-ready ChartSpec automatically adapted to result shape."""
-    if result.row_count <= 1 or not result.columns:
-        return ChartSpec(
-            chart_type="table",
-            title=question[:80],
-            labels=[],
-            datasets=[],
-        )
-
-    # Identify label column (first non-numeric column)
-    label_col: str | None = None
-    for col in result.columns:
-        sample = next((r.get(col) for r in result.rows if r.get(col) is not None), None)
-        if isinstance(sample, str):
-            label_col = col
-            break
-    if label_col is None:
-        label_col = result.columns[0]
-
-    metric_col = _choose_primary_metric_col(result.columns, result.rows)
-    if metric_col is None:
-        return ChartSpec(
-            chart_type="table",
-            title=question[:80],
-            labels=[],
-            datasets=[],
-        )
-
-    # Auto-refine chart type for clarity
-    chart_type: ChartType = plan_chart_type
-    if label_col.lower() in ("month", "quarter", "order_date", "date", "year"):
-        chart_type = "line"
-    elif (chart_type == "doughnut" and result.row_count > 8) or (
-        chart_type == "table" and result.row_count >= 2
-    ):
-        chart_type = "bar"
-
-    labels = [str(r.get(label_col, "")) for r in result.rows]
-    values = [float(r.get(metric_col) or 0.0) for r in result.rows]
-
-    datasets = [ChartDataset(label=_humanize_col(metric_col), data=values)]
-
-    # For profit analysis bar charts, optionally pair revenue & gross_profit (same IDR unit!)
-    if (
-        chart_type == "bar"
-        and metric_col == "gross_profit"
-        and "total_revenue" in result.columns
-    ):
-        rev_values = [float(r.get("total_revenue") or 0.0) for r in result.rows]
-        datasets = [
-            ChartDataset(label="Total Revenue", data=rev_values),
-            ChartDataset(label="Gross Profit", data=values),
-        ]
-
-    return ChartSpec(
-        chart_type=chart_type,
-        title=f"{_humanize_col(metric_col)} by {_humanize_col(label_col)}",
-        x_label=_humanize_col(label_col),
-        y_label=_humanize_col(metric_col),
-        labels=labels,
-        datasets=datasets,
-    )
+_humanize_col = humanize_col
+_choose_primary_metric_col = choose_primary_metric_col
 
 
 def synthesize_executive_report(
@@ -267,7 +167,7 @@ def synthesize_executive_report(
         numeric_vals = [
             float(r[metric_col])
             for r in result.rows
-            if isinstance(r.get(metric_col), (int, float))
+            if isinstance(r.get(metric_col), int | float)
         ]
         kpis.append(
             KPIHighlight(
@@ -282,7 +182,11 @@ def synthesize_executive_report(
             )
         )
         if numeric_vals:
-            is_rate = any(h in metric_col.lower() for h in PERCENT_HINTS) or "avg_" in metric_col.lower()
+            is_rate = (
+                metric_col.lower() == "roas"
+                or any(h in metric_col.lower() for h in PERCENT_HINTS)
+                or "avg_" in metric_col.lower()
+            )
             agg_val = (sum(numeric_vals) / len(numeric_vals)) if is_rate else sum(numeric_vals)
             agg_label = f"Avg. {_humanize_col(metric_col)}" if is_rate else f"Sum {_humanize_col(metric_col)}"
             kpis.append(
@@ -454,7 +358,8 @@ class SQLAnalystAgent:
 
         # ── Step 3: validate_sql ──────────────────────────────────────────────
         t2 = time.perf_counter()
-        validation = validate_sql(current_sql)
+        known_tables = {t.name for t in schema_info.tables}
+        validation = validate_sql(current_sql, known_tables=known_tables)
         if not validation.is_valid or plan.is_unsafe_request:
             reasons = list(validation.blocked_reasons)
             if plan.is_unsafe_request and plan.unsafe_reason and plan.unsafe_reason not in reasons:
@@ -608,7 +513,7 @@ class SQLAnalystAgent:
 
                 # Mandatory re-validation after every repair!
                 t_reval = time.perf_counter()
-                validation = validate_sql(current_sql)
+                validation = validate_sql(current_sql, known_tables=known_tables)
                 if not validation.is_valid:
                     _record(
                         "validate_sql",
@@ -662,18 +567,29 @@ class SQLAnalystAgent:
                 error_message=last_error,
             )
 
-        # ── Step 6: synthesize_report ─────────────────────────────────────────
+        # ── Step 6: synthesize_report + zero-hallucination numeric grounding ──
         t_syn = time.perf_counter()
         chart_spec = build_chart_spec(question, plan.chart_type, execution_result)
         summary, kpis = synthesize_executive_report(
             question, detected_lang, execution_result, chart_spec
         )
+        grounding = verify_numeric_grounding(summary, kpis, execution_result)
         _record(
             "synthesize_report",
-            "ok",
-            f"Synthesized {detected_lang.upper()} executive summary, {len(kpis)} KPIs, and '{chart_spec.chart_type}' chart spec.",
+            "ok" if grounding.is_grounded else "warning",
+            (
+                f"Synthesized {detected_lang.upper()} executive summary, {len(kpis)} KPIs, "
+                f"'{chart_spec.chart_type}' Chart.js v4 spec "
+                f"(numeric grounding: {grounding.verified_claims}/{grounding.checked_claims} verified)."
+            ),
             t_syn,
-            {"chart_type": chart_spec.chart_type, "kpi_count": len(kpis)},
+            {
+                "chart_type": chart_spec.chart_type,
+                "kpi_count": len(kpis),
+                "is_grounded": grounding.is_grounded,
+                "verified_claims": grounding.verified_claims,
+                "checked_claims": grounding.checked_claims,
+            },
         )
 
         return AnalystResponse(
@@ -688,6 +604,7 @@ class SQLAnalystAgent:
             validation=validation,
             execution=execution_result,
             chart=chart_spec,
+            grounding=grounding,
             retries_used=retries_used,
             total_latency_ms=round((time.perf_counter() - overall_start) * 1000.0, 2),
             trace=trace,

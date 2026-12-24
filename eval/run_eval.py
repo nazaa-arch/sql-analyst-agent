@@ -33,7 +33,7 @@ def _normalize_value(val: Any) -> Any:
         return None
     if isinstance(val, bool):
         return int(val)
-    if isinstance(val, (int, float)):
+    if isinstance(val, int | float):
         return round(float(val), 2)
     return str(val).strip().lower()
 

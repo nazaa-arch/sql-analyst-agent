@@ -10,6 +10,7 @@ from sql_analyst.sandbox import (
     SQLExecutionError,
     SQLSecurityError,
     SQLTimeoutError,
+    enforce_sql_limit,
     execute_readonly_sql,
     validate_sql,
 )
@@ -103,3 +104,43 @@ def test_runtime_sandbox_enforces_timeout(seeded_db: Path) -> None:
 def test_runtime_sandbox_raises_execution_error_on_bad_column(seeded_db: Path) -> None:
     with pytest.raises(SQLExecutionError):
         execute_readonly_sql(seeded_db, "SELECT nonexistent_col FROM orders")
+
+
+def test_automatic_limit_capping_and_schema_grounding(seeded_db: Path) -> None:
+    # Appends LIMIT when missing
+    capped_sql, applied = enforce_sql_limit("SELECT * FROM orders", max_rows=25)
+    assert applied is True
+    assert capped_sql.endswith("LIMIT 26")
+
+    # Caps excessive top-level LIMIT while leaving nested CTE LIMIT untouched
+    nested = "WITH top_w AS (SELECT * FROM warehouses LIMIT 5) SELECT * FROM top_w LIMIT 9999"
+    capped_nested, applied2 = enforce_sql_limit(nested, max_rows=50)
+    assert applied2 is True
+    assert "LIMIT 5)" in capped_nested
+    assert capped_nested.endswith("LIMIT 51")
+
+    # Leaves compliant LIMIT unchanged
+    ok_sql, applied3 = enforce_sql_limit("SELECT * FROM orders LIMIT 10", max_rows=50)
+    assert applied3 is False
+    assert ok_sql == "SELECT * FROM orders LIMIT 10"
+
+    # Runtime execution reports limit_applied and truncated accurately
+    res = execute_readonly_sql(seeded_db, "SELECT * FROM orders LIMIT 500", max_rows=20)
+    assert res.row_count == 20
+    assert res.truncated is True
+    assert res.limit_applied is True
+
+    # Schema grounding detects unknown tables while ignoring CTE aliases
+    known = {"orders", "brands", "ad_performance"}
+    val_ok = validate_sql(
+        "WITH daily AS (SELECT perf_date, ad_spend FROM ad_performance) SELECT * FROM daily",
+        known_tables=known,
+    )
+    assert val_ok.is_valid is True
+    assert val_ok.unknown_tables == []
+
+    val_hallucinated = validate_sql(
+        "SELECT * FROM hallucinated_revenue_table",
+        known_tables=known,
+    )
+    assert val_hallucinated.unknown_tables == ["hallucinated_revenue_table"]

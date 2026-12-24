@@ -22,6 +22,7 @@ from sql_analyst.schemas import (
     AnalystResponse,
     AskRequest,
     DatabaseSchemaResponse,
+    QueryResponse,
     ValidateSQLRequest,
     ValidationResult,
 )
@@ -95,6 +96,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             provider_override=req.provider,
             max_retries_override=req.max_retries,
             simulate_initial_error=req.simulate_initial_error,
+        )
+
+    @application.post("/v1/query", response_model=QueryResponse)
+    async def query_endpoint(req: AskRequest) -> QueryResponse:
+        res = await agent.ask(
+            question=req.question,
+            provider_override=req.provider,
+            max_retries_override=req.max_retries,
+            simulate_initial_error=req.simulate_initial_error,
+        )
+        return QueryResponse(
+            question=res.question,
+            language=res.language,
+            provider=res.provider,
+            status=res.status,
+            sql=res.sql,
+            columns=res.execution.columns if res.execution else [],
+            rows=res.execution.rows if res.execution else [],
+            row_count=res.execution.row_count if res.execution else 0,
+            truncated=res.execution.truncated if res.execution else False,
+            execution_ms=res.execution.execution_time_ms if res.execution else res.total_latency_ms,
+            chartjs_config=res.chart.chartjs_config if res.chart else None,
+            chart=res.chart,
+            summary=res.summary,
+            kpis=res.kpis,
+            grounding=res.grounding,
+            retries_used=res.retries_used,
+            validation=res.validation,
+            trace=res.trace,
+            error_message=res.error_message,
         )
 
     @application.post("/v1/validate-sql", response_model=ValidationResult)

@@ -75,6 +75,26 @@ CREATE TABLE IF NOT EXISTS shipments (
     is_delayed INTEGER NOT NULL CHECK(is_delayed IN (0, 1))
 );
 
+CREATE TABLE IF NOT EXISTS brands (
+    brand_id INTEGER PRIMARY KEY,
+    brand_code TEXT UNIQUE NOT NULL,
+    brand_name TEXT UNIQUE NOT NULL,
+    category_focus TEXT NOT NULL,
+    monthly_budget_idr REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ad_performance (
+    perf_id INTEGER PRIMARY KEY,
+    brand_id INTEGER NOT NULL REFERENCES brands(brand_id),
+    perf_date TEXT NOT NULL,
+    channel TEXT NOT NULL CHECK(channel IN ('Meta Ads', 'Google Ads', 'TikTok Ads', 'Marketplace Ads')),
+    impressions INTEGER NOT NULL,
+    clicks INTEGER NOT NULL,
+    ad_spend REAL NOT NULL,
+    attributed_orders INTEGER NOT NULL,
+    attributed_revenue REAL NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_orders_date ON orders(order_date);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
@@ -83,6 +103,9 @@ CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
 CREATE INDEX IF NOT EXISTS idx_order_items_product ON order_items(product_id);
 CREATE INDEX IF NOT EXISTS idx_shipments_carrier ON shipments(carrier);
 CREATE INDEX IF NOT EXISTS idx_shipments_warehouse ON shipments(warehouse_id);
+CREATE INDEX IF NOT EXISTS idx_ad_perf_date ON ad_performance(perf_date);
+CREATE INDEX IF NOT EXISTS idx_ad_perf_brand ON ad_performance(brand_id);
+CREATE INDEX IF NOT EXISTS idx_ad_perf_channel ON ad_performance(channel);
 """
 
 WAREHOUSE_SEED: list[tuple[int, str, str, str, str, str, int]] = [
@@ -206,6 +229,33 @@ WAREHOUSE_DELAY_BONUS: dict[int, float] = {
     5: 1.2,   # Makassar
 }
 
+# Synthetic multi-brand marketing & ROAS seed (generic public demo brands)
+BRAND_SEED: list[tuple[int, str, str, str, float]] = [
+    (1, "BRD-NVT", "NovaTech", "Electronics", 180000000.0),
+    (2, "BRD-LMW", "LoomWear", "Fashion", 145000000.0),
+    (3, "BRD-HMC", "HomeCraft", "Home", 120000000.0),
+    (4, "BRD-PRH", "PureHarvest", "Groceries", 95000000.0),
+    (5, "BRD-VTP", "VitalPeak", "Health", 110000000.0),
+]
+
+AD_CHANNELS: list[str] = ["Meta Ads", "Google Ads", "TikTok Ads", "Marketplace Ads"]
+
+# Base (daily_spend_idr, base_roas, base_ctr) per brand for realistic multi-brand separation
+BRAND_AD_PROFILES: dict[int, tuple[float, float, float]] = {
+    1: (1450000.0, 4.65, 0.032),  # NovaTech: high ticket, strong ROAS
+    2: (1180000.0, 3.85, 0.041),  # LoomWear: strong engagement
+    3: (980000.0, 3.30, 0.028),   # HomeCraft: steady mid-range
+    4: (780000.0, 5.10, 0.045),   # PureHarvest: high repeat velocity, top ROAS
+    5: (890000.0, 2.95, 0.025),   # VitalPeak: competitive acquisition
+}
+
+CHANNEL_ROAS_MULTIPLIER: dict[str, float] = {
+    "Meta Ads": 0.96,
+    "Google Ads": 1.14,
+    "TikTok Ads": 0.88,
+    "Marketplace Ads": 1.22,
+}
+
 
 def seed_database(db_path: str | Path, force: bool = False, seed: int = 42) -> Path:
     """Create and seed the deterministic enterprise analytics SQLite database."""
@@ -217,11 +267,12 @@ def seed_database(db_path: str | Path, force: bool = False, seed: int = 42) -> P
         try:
             with closing(sqlite3.connect(target)) as conn:
                 row = conn.execute(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='orders'"
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('orders', 'ad_performance')"
                 ).fetchone()
-                if row and row[0] == 1:
+                if row and row[0] == 2:
                     cnt = conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
-                    if cnt >= 600:
+                    ad_cnt = conn.execute("SELECT COUNT(*) FROM ad_performance").fetchone()[0]
+                    if cnt >= 600 and ad_cnt >= 1000:
                         is_valid_seed = True
         except sqlite3.DatabaseError:
             is_valid_seed = False
@@ -420,6 +471,72 @@ def seed_database(db_path: str | Path, force: bool = False, seed: int = 42) -> P
             shipments_rows,
         )
 
+        # 5. Synthetic Brands (5) & Daily Ad Performance (60 days x 5 brands x 4 channels = 1,200 rows)
+        # Uses an independent RNG stream so core e-commerce tables remain bit-for-bit deterministic.
+        ad_rng = random.Random(seed + 100)
+        conn.executemany(
+            """
+            INSERT INTO brands
+                (brand_id, brand_code, brand_name, category_focus, monthly_budget_idr)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            BRAND_SEED,
+        )
+
+        ad_rows: list[tuple[Any, ...]] = []
+        perf_id = 1
+        ad_end_date = date(2026, 6, 30)
+        ad_start_date = ad_end_date - timedelta(days=59)  # 60 inclusive days
+
+        for day_idx in range(60):
+            pdate = ad_start_date + timedelta(days=day_idx)
+            # Mild weekend uplift and gradual optimization trend across the 60-day window
+            weekend_factor = 1.12 if pdate.weekday() >= 5 else 1.0
+            trend_factor = 1.0 + (day_idx / 60.0) * 0.08
+            for brand_id, _bcode, _bname, _cat, _budget in BRAND_SEED:
+                base_spend, base_roas, base_ctr = BRAND_AD_PROFILES[brand_id]
+                for channel in AD_CHANNELS:
+                    ch_mult = CHANNEL_ROAS_MULTIPLIER[channel]
+                    daily_spend = round(
+                        base_spend * weekend_factor * ad_rng.uniform(0.82, 1.22),
+                        2,
+                    )
+                    cpm = ad_rng.uniform(22000.0, 38000.0)
+                    impressions = max(1500, int(round((daily_spend / cpm) * 1000)))
+                    ctr = max(0.01, base_ctr * ad_rng.uniform(0.80, 1.25))
+                    clicks = max(25, int(round(impressions * ctr)))
+                    roas_sample = max(
+                        1.1,
+                        base_roas * ch_mult * trend_factor * ad_rng.uniform(0.86, 1.16),
+                    )
+                    attributed_revenue = round(daily_spend * roas_sample, 2)
+                    avg_ticket = ad_rng.uniform(220000.0, 520000.0)
+                    attributed_orders = max(1, int(round(attributed_revenue / avg_ticket)))
+                    ad_rows.append(
+                        (
+                            perf_id,
+                            brand_id,
+                            pdate.isoformat(),
+                            channel,
+                            impressions,
+                            clicks,
+                            daily_spend,
+                            attributed_orders,
+                            attributed_revenue,
+                        )
+                    )
+                    perf_id += 1
+
+        conn.executemany(
+            """
+            INSERT INTO ad_performance
+                (perf_id, brand_id, perf_date, channel, impressions, clicks,
+                 ad_spend, attributed_orders, attributed_revenue)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ad_rows,
+        )
+
         conn.commit()
     finally:
         conn.close()
@@ -465,6 +582,24 @@ def get_schema_info(db_path: str | Path, sample_limit: int = 3) -> DatabaseSchem
             columns: list[ColumnSchema] = []
             for col in conn.execute(f'PRAGMA table_info("{quoted_tname}")').fetchall():
                 cname = col["name"]
+                quoted_cname = cname.replace('"', '""')
+                col_type = (col["type"] or "TEXT").upper()
+                sample_values: list[Any] = []
+                # Introspect distinct values for low-cardinality categorical/text columns
+                if not bool(col["pk"]) and "TEXT" in col_type and "date" not in cname.lower() and "email" not in cname.lower():
+                    distinct_cnt = int(
+                        conn.execute(
+                            f'SELECT COUNT(DISTINCT "{quoted_cname}") FROM "{quoted_tname}" WHERE "{quoted_cname}" IS NOT NULL'
+                        ).fetchone()[0]
+                    )
+                    if 1 <= distinct_cnt <= 12:
+                        sample_values = [
+                            r[0]
+                            for r in conn.execute(
+                                f'SELECT DISTINCT "{quoted_cname}" FROM "{quoted_tname}" '
+                                f'WHERE "{quoted_cname}" IS NOT NULL ORDER BY "{quoted_cname}" LIMIT 8'
+                            ).fetchall()
+                        ]
                 columns.append(
                     ColumnSchema(
                         name=cname,
@@ -472,6 +607,7 @@ def get_schema_info(db_path: str | Path, sample_limit: int = 3) -> DatabaseSchem
                         nullable=not bool(col["notnull"]),
                         primary_key=bool(col["pk"]),
                         foreign_key=fk_map.get(cname),
+                        sample_values=sample_values,
                     )
                 )
 
@@ -511,12 +647,15 @@ def get_schema_context(
     info = schema_info or get_schema_info(db_path, sample_limit=2)
     chosen = set(selected_tables) if selected_tables else None
     lines: list[str] = [
-        "-- SQLite Enterprise E-Commerce & Logistics Schema",
+        "-- SQLite Enterprise E-Commerce, Logistics & Marketing ROAS Schema",
         "-- Business Definitions:",
         "--   Recognized Revenue / Valid Sales: orders.status IN ('completed', 'shipped')",
         "--   Order Gross Line Total: order_items.line_total = quantity * unit_price",
         "--   Order Net Total: orders.total_amount = MAX(0, SUM(line_total) - discount_amount)",
         "--   Delayed Shipment Flag: shipments.is_delayed = 1 when delivery_days > 4",
+        "--   ROAS (Return on Ad Spend): ROUND(SUM(ad_performance.attributed_revenue) / NULLIF(SUM(ad_performance.ad_spend), 0), 2)",
+        "--   CTR (%): ROUND(100.0 * SUM(ad_performance.clicks) / NULLIF(SUM(ad_performance.impressions), 0), 2)",
+        "--   CPA (Cost Per Acquisition): ROUND(SUM(ad_performance.ad_spend) / NULLIF(SUM(ad_performance.attributed_orders), 0), 2)",
         "",
     ]
     for table in info.tables:
@@ -527,6 +666,11 @@ def get_schema_context(
         fks = [f"{c.name} -> {c.foreign_key}" for c in table.columns if c.foreign_key]
         if fks:
             lines.append(f"-- Foreign Keys: {', '.join(fks)}")
+        distinct_hints = [
+            f"{c.name}={c.sample_values}" for c in table.columns if c.sample_values
+        ]
+        if distinct_hints:
+            lines.append(f"-- Distinct Values: {'; '.join(distinct_hints)}")
         if table.sample_rows:
             lines.append(f"-- Sample Row: {table.sample_rows[0]}")
         lines.append("")

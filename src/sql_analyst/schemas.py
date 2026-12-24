@@ -15,19 +15,21 @@ StepName = Literal[
     "execute_sql",
     "self_correct",
     "synthesize_report",
+    "verify_grounding",
 ]
 StepStatus = Literal["ok", "warning", "error", "blocked"]
 ResponseStatus = Literal["completed", "blocked", "error"]
 
 
 class ColumnSchema(BaseModel):
-    """Metadata for a single SQLite column."""
+    """Metadata for a single SQLite column, including sample distinct values."""
 
     name: str
     data_type: str
     nullable: bool = True
     primary_key: bool = False
     foreign_key: str | None = None
+    sample_values: list[Any] = Field(default_factory=list)
 
 
 class TableSchema(BaseModel):
@@ -70,6 +72,7 @@ class ValidationResult(BaseModel):
     blocked_reasons: list[str] = Field(default_factory=list)
     statement_type: str = "UNKNOWN"
     tables_referenced: list[str] = Field(default_factory=list)
+    unknown_tables: list[str] = Field(default_factory=list)
 
 
 class ToolStep(BaseModel):
@@ -90,6 +93,7 @@ class SQLExecutionResult(BaseModel):
     rows: list[dict[str, Any]] = Field(default_factory=list)
     row_count: int = 0
     truncated: bool = False
+    limit_applied: bool = False
     execution_time_ms: float = 0.0
 
 
@@ -97,11 +101,11 @@ class ChartDataset(BaseModel):
     """Single data series for Chart.js visualization."""
 
     label: str
-    data: list[float]
+    data: list[float | None]
 
 
 class ChartSpec(BaseModel):
-    """Chart.js-ready visualization specification."""
+    """Chart.js-ready visualization specification (including full Chart.js v4 config)."""
 
     chart_type: ChartType
     title: str
@@ -109,6 +113,7 @@ class ChartSpec(BaseModel):
     y_label: str | None = None
     labels: list[str] = Field(default_factory=list)
     datasets: list[ChartDataset] = Field(default_factory=list)
+    chartjs_config: dict[str, Any] | None = None
 
 
 class KPIHighlight(BaseModel):
@@ -116,6 +121,16 @@ class KPIHighlight(BaseModel):
 
     label: str
     value: str
+
+
+class GroundingReport(BaseModel):
+    """Zero-hallucination numeric verification report against actual SQL output."""
+
+    is_grounded: bool = True
+    checked_claims: int = 0
+    verified_claims: int = 0
+    ungrounded_claims: list[str] = Field(default_factory=list)
+    verified_values: list[str] = Field(default_factory=list)
 
 
 class AskRequest(BaseModel):
@@ -163,7 +178,32 @@ class AnalystResponse(BaseModel):
     validation: ValidationResult
     execution: SQLExecutionResult | None = None
     chart: ChartSpec | None = None
+    grounding: GroundingReport | None = None
     retries_used: int = 0
     total_latency_ms: float = 0.0
+    trace: list[ToolStep] = Field(default_factory=list)
+    error_message: str | None = None
+
+
+class QueryResponse(BaseModel):
+    """Streamlined production API response for POST /v1/query."""
+
+    question: str
+    language: LanguageCode
+    provider: str
+    status: ResponseStatus
+    sql: str
+    columns: list[str] = Field(default_factory=list)
+    rows: list[dict[str, Any]] = Field(default_factory=list)
+    row_count: int = 0
+    truncated: bool = False
+    execution_ms: float = 0.0
+    chartjs_config: dict[str, Any] | None = None
+    chart: ChartSpec | None = None
+    summary: str
+    kpis: list[KPIHighlight] = Field(default_factory=list)
+    grounding: GroundingReport | None = None
+    retries_used: int = 0
+    validation: ValidationResult
     trace: list[ToolStep] = Field(default_factory=list)
     error_message: str | None = None

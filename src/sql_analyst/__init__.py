@@ -1,3 +1,3 @@
-"""SQL Analyst Agent: Autonomous read-only SQL analytics agent with self-correction."""
+"""SQL Analyst Agent: Zero-hallucination read-only SQL analytics agent with Chart.js v4."""
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"

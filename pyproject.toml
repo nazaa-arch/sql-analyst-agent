@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sql-analyst-agent"
-version = "1.0.0"
-description = "Autonomous read-only SQL Analyst Agent with strict SQLite security sandbox, self-correction loop, Chart.js recommendations, and 30-task evaluation harness."
+version = "2.0.0"
+description = "Zero-hallucination read-only SQL Analyst Agent with strict SQLite security sandbox, schema grounding, multi-brand ROAS analytics, Chart.js v4 auto-specs, numeric verifier, FastAPI + CLI, and 30-task eval harness."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
@@ -26,6 +26,9 @@ dev = [
   "pytest-asyncio>=0.23.0",
   "ruff>=0.6.0",
 ]
+
+[project.scripts]
+sql-analyst = "sql_analyst.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

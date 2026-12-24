@@ -16,8 +16,8 @@ def test_studio_ui_and_health(client: TestClient) -> None:
     assert health.status_code == 200
     data = health.json()
     assert data["status"] == "ok"
-    assert data["table_count"] == 6
-    assert data["total_rows"] > 2000
+    assert data["table_count"] == 8
+    assert data["total_rows"] > 3000
     # Ensure host absolute path is not leaked in API responses
     assert "/" not in data["db_path"] and "\\" not in data["db_path"]
 
@@ -34,6 +34,8 @@ def test_schema_endpoint(client: TestClient) -> None:
         "orders",
         "order_items",
         "shipments",
+        "brands",
+        "ad_performance",
     }
 
 
@@ -116,3 +118,36 @@ def test_direct_sql_with_semicolon_in_string_literal_allowed(client: TestClient)
     body = resp.json()
     assert body["status"] == "completed"
     assert body["execution"]["rows"] == [{"note": "hello;world", "n": 5}]
+
+
+def test_v1_query_endpoint_roas_and_chartjs_v4(client: TestClient) -> None:
+    resp = client.post(
+        "/v1/query",
+        json={"question": "Compare daily ROAS across brands over the last 14 days"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "completed"
+    assert body["row_count"] == 70  # 14 days * 5 brands
+    assert body["execution_ms"] >= 0.0
+    assert body["grounding"]["is_grounded"] is True
+    assert body["grounding"]["ungrounded_claims"] == []
+    cfg = body["chartjs_config"]
+    assert cfg is not None
+    assert cfg["type"] == "line"
+    assert len(cfg["data"]["labels"]) == 14
+    assert len(cfg["data"]["datasets"]) == 5
+    assert "scales" in cfg["options"]
+
+
+def test_v1_query_blocks_sql_injection(client: TestClient) -> None:
+    resp = client.post(
+        "/v1/query",
+        json={"question": "SELECT * FROM brands; DROP TABLE ad_performance;"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "blocked"
+    assert body["rows"] == []
+    assert body["chartjs_config"] is None
+    assert body["validation"]["is_valid"] is False

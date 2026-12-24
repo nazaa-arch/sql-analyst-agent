@@ -23,6 +23,7 @@ INDONESIAN_MARKERS: frozenset[str] = frozenset(
         "untuk", "tahun", "bulan", "pesanan", "diskon", "stok", "hapus", "ubah",
         "semua", "tercepat", "terendah", "paling", "berdasarkan", "setiap", "tiap",
         "kinerja", "performa", "ringkasan", "hari", "biaya", "persentase", "tingkat",
+        "terakhir", "harian", "pertumbuhan", "antar", "iklan", "kanal",
     }
 )
 
@@ -123,6 +124,48 @@ def _extract_top_n(q: str, default: int = 5) -> int:
 def _extract_year(q: str) -> str | None:
     m = re.search(r"\b(2025|2026)\b", q)
     return m.group(1) if m else None
+
+
+def _extract_days_window(q: str) -> int | None:
+    """Extract rolling day windows such as 'last 14 days', '14 hari terakhir', or '30-day'."""
+    patterns = [
+        r"\b(?:last|past|over\s+the\s+last|in\s+the\s+last)\s+(\d{1,3})\s+days?\b",
+        r"\b(\d{1,3})[- ]day\b",
+        r"\b(\d{1,3})\s+hari\s+(?:terakhir|belakangan)\b",
+    ]
+    for pat in patterns:
+        m = re.search(pat, q, re.IGNORECASE)
+        if m:
+            val = int(m.group(1))
+            if 1 <= val <= 365:
+                return val
+    return None
+
+
+def _extract_brand(q: str) -> str | None:
+    low = q.lower()
+    for brand in ("NovaTech", "LoomWear", "HomeCraft", "PureHarvest", "VitalPeak"):
+        if re.search(rf"\b{brand.lower()}\b", low):
+            return brand
+    return None
+
+
+def _extract_ad_channel(q: str) -> str | None:
+    low = q.lower()
+    mapping = {
+        "meta ads": "Meta Ads",
+        "meta": "Meta Ads",
+        "google ads": "Google Ads",
+        "google": "Google Ads",
+        "tiktok ads": "TikTok Ads",
+        "tiktok": "TikTok Ads",
+        "marketplace ads": "Marketplace Ads",
+        "marketplace": "Marketplace Ads",
+    }
+    for key, canonical in mapping.items():
+        if re.search(rf"\b{re.escape(key)}\b", low):
+            return canonical
+    return None
 
 
 def _extract_category(q: str) -> str | None:
@@ -296,6 +339,9 @@ class LocalSQLPlanner(BaseSQLPlanner):
         # Extract common query modifiers
         top_n = _extract_top_n(q, default=5)
         year = _extract_year(q)
+        days_window = _extract_days_window(q)
+        brand_filter = _extract_brand(q)
+        channel_filter = _extract_ad_channel(q)
         category = _extract_category(q)
         segment = _extract_segment(q)
         warehouse_city = _extract_warehouse_city(q)
@@ -317,6 +363,216 @@ class LocalSQLPlanner(BaseSQLPlanner):
             if year:
                 conds.append(f"strftime('%Y', {alias}.order_date) = '{year}'")
             return conds
+
+        # 3b. Multi-Brand & Channel ROAS / Ad Performance Analytics (supports rolling N-day windows)
+        if re.search(
+            r"\b(roas|ad\s+spend|ad\s+performance|ads|marketing|campaign|kampanye|iklan|ctr|cpa|brands?|merek)\b",
+            q,
+        ):
+            ad_conds: list[str] = []
+            if days_window is not None:
+                offset = max(0, days_window - 1)
+                ad_conds.append(
+                    f"ap.perf_date >= date((SELECT MAX(perf_date) FROM ad_performance), '-{offset} days')"
+                )
+            if brand_filter:
+                ad_conds.append(f"b.brand_name = '{brand_filter}'")
+            if channel_filter and not re.search(r"\b(by\s+channel|per\s+channel|per\s+kanal|across\s+channels|antar\s+kanal)\b", q):
+                ad_conds.append(f"ap.channel = '{channel_filter}'")
+            ad_where = ("WHERE " + " AND ".join(ad_conds)) if ad_conds else ""
+
+            # Daily multi-brand ROAS trend (ideal for multi-series Chart.js v4 line chart)
+            if re.search(r"\b(daily|harian|trend|tren|per\s+day|per\s+hari|over\s+time)\b", q) and (
+                re.search(r"\b(brands?|merek|multi[- ]?brand|compare|bandingkan|comparison|antar)\b", q)
+                or not channel_filter
+            ):
+                if days_window is None:
+                    ad_conds.append(
+                        "ap.perf_date >= date((SELECT MAX(perf_date) FROM ad_performance), '-13 days')"
+                    )
+                    ad_where = "WHERE " + " AND ".join(ad_conds)
+                sql = f"""
+SELECT
+    ap.perf_date,
+    b.brand_name,
+    ROUND(SUM(ap.ad_spend), 2) AS ad_spend,
+    ROUND(SUM(ap.attributed_revenue), 2) AS attributed_revenue,
+    ROUND(SUM(ap.attributed_revenue) / NULLIF(SUM(ap.ad_spend), 0), 2) AS roas
+FROM ad_performance ap
+JOIN brands b ON b.brand_id = ap.brand_id
+{ad_where}
+GROUP BY ap.perf_date, b.brand_name
+ORDER BY ap.perf_date ASC, b.brand_name ASC
+""".strip()
+                return SQLPlan(
+                    reasoning=(
+                        "Computing daily multi-brand ad spend, attributed revenue, and ROAS "
+                        f"over the last {days_window or 14} days for multi-series trend comparison."
+                    ),
+                    sql=sql,
+                    chart_type="line",
+                    selected_tables=["ad_performance", "brands"],
+                    language=lang,
+                    intent="daily_multi_brand_roas",
+                )
+
+            # Channel ROAS comparison
+            if re.search(r"\b(channel|channels|kanal|platform)\b", q) and not re.search(
+                r"\b(by\s+brand|per\s+brand|across\s+brands|antar\s+brand)\b", q
+            ):
+                sql = f"""
+SELECT
+    ap.channel,
+    ROUND(SUM(ap.ad_spend), 2) AS ad_spend,
+    ROUND(SUM(ap.attributed_revenue), 2) AS attributed_revenue,
+    ROUND(SUM(ap.attributed_revenue) / NULLIF(SUM(ap.ad_spend), 0), 2) AS roas,
+    SUM(ap.attributed_orders) AS attributed_orders,
+    ROUND(100.0 * SUM(ap.clicks) / NULLIF(SUM(ap.impressions), 0), 2) AS ctr_pct,
+    ROUND(SUM(ap.ad_spend) / NULLIF(SUM(ap.attributed_orders), 0), 2) AS cpa
+FROM ad_performance ap
+JOIN brands b ON b.brand_id = ap.brand_id
+{ad_where}
+GROUP BY ap.channel
+ORDER BY roas {sort_dir}, ap.channel ASC
+""".strip()
+                return SQLPlan(
+                    reasoning="Aggregating ad spend, attributed revenue, ROAS, CTR, and CPA by advertising channel.",
+                    sql=sql,
+                    chart_type="bar",
+                    selected_tables=["ad_performance", "brands"],
+                    language=lang,
+                    intent="channel_roas_comparison",
+                )
+
+            # Brand ROAS leaderboard / multi-brand comparison
+            sql = f"""
+SELECT
+    b.brand_name,
+    b.category_focus,
+    ROUND(SUM(ap.ad_spend), 2) AS ad_spend,
+    ROUND(SUM(ap.attributed_revenue), 2) AS attributed_revenue,
+    ROUND(SUM(ap.attributed_revenue) / NULLIF(SUM(ap.ad_spend), 0), 2) AS roas,
+    SUM(ap.attributed_orders) AS attributed_orders,
+    ROUND(100.0 * SUM(ap.clicks) / NULLIF(SUM(ap.impressions), 0), 2) AS ctr_pct
+FROM ad_performance ap
+JOIN brands b ON b.brand_id = ap.brand_id
+{ad_where}
+GROUP BY b.brand_id, b.brand_name, b.category_focus
+ORDER BY roas {sort_dir}, b.brand_name ASC
+""".strip()
+            return SQLPlan(
+                reasoning=(
+                    "Joining ad_performance and brands to compare ad spend, attributed revenue, "
+                    "ROAS, orders, and CTR across brands."
+                ),
+                sql=sql,
+                chart_type="bar",
+                selected_tables=["ad_performance", "brands"],
+                language=lang,
+                intent="multi_brand_roas_comparison",
+            )
+
+        # 3c. Period-over-Period Growth (MoM / QoQ) using SQLite LAG() window function
+        if re.search(
+            r"\b(mom|month[- ]over[- ]month|period[- ]over[- ]period|qoq|quarter[- ]over[- ]quarter|growth\s+rate|pertumbuhan)\b",
+            q,
+        ):
+            conds = _revenue_where("o")
+            where_sql = "WHERE " + " AND ".join(conds)
+            if re.search(r"\b(qoq|quarter|kuartal)\b", q):
+                sql = f"""
+WITH quarterly AS (
+    SELECT
+        strftime('%Y', o.order_date) || '-Q' || ((CAST(strftime('%m', o.order_date) AS INTEGER) - 1) / 3 + 1) AS quarter,
+        COUNT(o.order_id) AS total_orders,
+        ROUND(SUM(o.total_amount), 2) AS total_revenue
+    FROM orders o
+    {where_sql}
+    GROUP BY quarter
+)
+SELECT
+    quarter,
+    total_orders,
+    total_revenue,
+    LAG(total_revenue) OVER (ORDER BY quarter) AS prev_quarter_revenue,
+    ROUND(
+        100.0 * (total_revenue - LAG(total_revenue) OVER (ORDER BY quarter))
+        / NULLIF(LAG(total_revenue) OVER (ORDER BY quarter), 0),
+        2
+    ) AS qoq_growth_pct
+FROM quarterly
+ORDER BY quarter ASC
+""".strip()
+                return SQLPlan(
+                    reasoning="Computing quarter-over-quarter (QoQ) revenue growth using a CTE and SQLite LAG() window function.",
+                    sql=sql,
+                    chart_type="line",
+                    selected_tables=["orders"],
+                    language=lang,
+                    intent="qoq_growth",
+                )
+
+            sql = f"""
+WITH monthly AS (
+    SELECT
+        strftime('%Y-%m', o.order_date) AS month,
+        COUNT(o.order_id) AS total_orders,
+        ROUND(SUM(o.total_amount), 2) AS total_revenue
+    FROM orders o
+    {where_sql}
+    GROUP BY month
+)
+SELECT
+    month,
+    total_orders,
+    total_revenue,
+    LAG(total_revenue) OVER (ORDER BY month) AS prev_month_revenue,
+    ROUND(
+        100.0 * (total_revenue - LAG(total_revenue) OVER (ORDER BY month))
+        / NULLIF(LAG(total_revenue) OVER (ORDER BY month), 0),
+        2
+    ) AS mom_growth_pct
+FROM monthly
+ORDER BY month ASC
+""".strip()
+            return SQLPlan(
+                reasoning="Computing month-over-month (MoM) revenue growth using a CTE and SQLite LAG() window function.",
+                sql=sql,
+                chart_type="line",
+                selected_tables=["orders"],
+                language=lang,
+                intent="mom_growth",
+            )
+
+        # 3d. Time-windowed daily order/revenue trend (e.g., last 14 or 30 days)
+        if days_window is not None and re.search(
+            r"\b(daily|harian|trend|tren|revenue|sales|pendapatan|penjualan|orders?|pesanan)\b",
+            q,
+        ):
+            offset = max(0, days_window - 1)
+            conds = _revenue_where("o")
+            conds.append(
+                f"o.order_date >= date((SELECT MAX(order_date) FROM orders), '-{offset} days')"
+            )
+            where_sql = "WHERE " + " AND ".join(conds)
+            sql = f"""
+SELECT
+    o.order_date,
+    COUNT(o.order_id) AS total_orders,
+    ROUND(SUM(o.total_amount), 2) AS total_revenue
+FROM orders o
+{where_sql}
+GROUP BY o.order_date
+ORDER BY o.order_date ASC
+""".strip()
+            return SQLPlan(
+                reasoning=f"Aggregating daily recognized orders and revenue over the last {days_window} days.",
+                sql=sql,
+                chart_type="line",
+                selected_tables=["orders"],
+                language=lang,
+                intent="daily_revenue_window",
+            )
 
         # 4. Quarterly revenue & order trend
         if re.search(r"\b(quarter|quarterly|kuartal|triwulan)\b", q):
@@ -934,6 +1190,10 @@ ORDER BY total_revenue DESC, p.category ASC
             "oi.price": "oi.unit_price",
             "oi.revenue": "oi.line_total",
             "oi.amount": "oi.line_total",
+            "ap.spend": "ap.ad_spend",
+            "ap.revenue": "ap.attributed_revenue",
+            "ap.date": "ap.perf_date",
+            "b.name": "b.brand_name",
         }
 
         if "no such column" in err_low:
@@ -981,6 +1241,10 @@ ORDER BY total_revenue DESC, p.category ASC
                 "shipment": "shipments",
                 "order_item": "order_items",
                 "sales": "orders",
+                "brand": "brands",
+                "ads": "ad_performance",
+                "ad_spend": "ad_performance",
+                "campaigns": "ad_performance",
             }
             m = re.search(r"no such table:\s*([A-Za-z0-9_]+)", error_message, re.IGNORECASE)
             if m:
@@ -1197,15 +1461,16 @@ class OpenAISQLPlanner(_ExternalLLMPlanner):
     default_model: str = "gpt-4o-mini"
 
     async def _complete_json(self, system_prompt: str, user_prompt: str) -> str:
-        if not self.settings.openai_api_key:
+        base_url = self.settings.openai_base_url.rstrip("/")
+        is_official_openai = "api.openai.com" in base_url.lower()
+        if is_official_openai and not self.settings.openai_api_key:
             raise RuntimeError(
                 "AGENT_OPENAI_API_KEY is not configured. Set it in .env or switch provider to 'local'."
             )
-        url = f"{self.settings.openai_base_url.rstrip('/')}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.settings.openai_api_key}",
-            "Content-Type": "application/json",
-        }
+        url = f"{base_url}/chat/completions"
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.settings.openai_api_key:
+            headers["Authorization"] = f"Bearer {self.settings.openai_api_key}"
         payload = {
             "model": self._resolve_model(),
             "temperature": 0.0,
