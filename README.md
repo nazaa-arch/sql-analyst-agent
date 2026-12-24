@@ -204,3 +204,11 @@ python eval/run_eval.py --strict
 ## License
 
 MIT License — Copyright (c) 2026 Muhammad Naza Firmansyah. See [LICENSE](LICENSE).
+
+
+---
+
+## Production Case Study
+
+Read-only SQL sandbox, self-correction loop, and zero-hallucination numeric verifier battle-tested in production inside an Indonesian live-commerce & digital marketing agency's AI Consultant toolkit:
+- Enables natural-language analytics across 3,600+ live operational records (brand GMV, ROAS, live-selling host GPM, organic content ER%, and role-scoped attendance) using ephemeral per-role `:memory:` SQLite projections, strict `SELECT`/`WITH` validation, automatic `LIMIT` enforcement, and 100% numeric grounding verification.
